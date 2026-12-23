@@ -1,0 +1,36 @@
+/* SPDX-FileCopyrightText: 2026 John Couppe
+   SPDX-License-Identifier: AGPL-3.0-or-later
+
+   New Talk : coloration des messages par agent.
+   Le serveur expose data-actor-type et data-actor-id sur chaque message
+   (patch de MessageItem.vue). On colore donc de facon fiable, cote serveur,
+   pour le web ET pour l'application Android (qui lit les memes donnees). */
+
+/* --- Thor (bot-fa9f0298...) : jaune --- */
+.message[data-actor-id^='bot-fa9f0298'] {
+	background-color: rgba(255, 200, 0, 0.14) !important;
+	border-left: 4px solid #ffc800 !important;
+	border-radius: 8px;
+	padding-inline-start: 8px;
+}
+
+/* --- Jarvis / OpenClaw (bot-f7981918...) : rouge --- */
+.message[data-actor-id^='bot-f7981918'] {
+	background-color: rgba(230, 60, 60, 0.14) !important;
+	border-left: 4px solid #e63c3c !important;
+	border-radius: 8px;
+	padding-inline-start: 8px;
+}
+
+/* --- Architecte : bleu (si un bot dedie est cree plus tard) --- */
+.message[data-actor-id^='bot-architecte'] {
+	background-color: rgba(60, 130, 255, 0.14) !important;
+	border-left: 4px solid #3c82ff !important;
+	border-radius: 8px;
+	padding-inline-start: 8px;
+}
+
+/* --- Repli lisible : tout message de bot non identifie garde un liseré --- */
+.message--from-bot {
+	border-left: 2px solid var(--color-border-dark);
+}

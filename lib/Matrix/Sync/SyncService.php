@@ -1,0 +1,255 @@
+<?php
+
+declare(strict_types=1);
+/**
+ * SPDX-FileCopyrightText: 2026 Nextcloud GmbH and Nextcloud contributors
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+
+namespace OCA\Talk\Matrix\Sync;
+
+use OCA\Talk\Matrix\Client\Client;
+use OCA\Talk\Matrix\Client\Exception\MatrixException;
+use OCA\Talk\Matrix\Client\Exception\UnknownTokenException;
+use OCA\Talk\Matrix\Model\Account;
+use OCA\Talk\Matrix\Model\AccountMapper;
+use OCA\Talk\Matrix\Service\AccountService;
+use OCP\AppFramework\Db\DoesNotExistException;
+use OCP\AppFramework\Utility\ITimeFactory;
+use Psr\Log\LoggerInterface;
+
+/**
+ * Runs /sync for one account under a per-account lock and applies the
+ * batches to the mirrored conversations
+ */
+class SyncService {
+	/** Seconds between two syncs of an account */
+	public const SYNC_INTERVAL = 30;
+	/** Seconds a sync lock outlives the sync budget, in case the process dies */
+	public const LOCK_SECONDS = 60;
+
+	/**
+	 * Members are lazy-loaded, an initial sync only brings the latest
+	 * messages of each room, of the ephemeral events only read receipts
+	 * and of the account data only the push rules
+	 */
+	public const FILTER = [
+		'presence' => ['types' => []],
+		'account_data' => ['types' => ['m.push_rules']],
+		'room' => [
+			'state' => ['lazy_load_members' => true],
+			'timeline' => ['limit' => 10, 'lazy_load_members' => true],
+			'ephemeral' => ['types' => ['m.receipt']],
+			'account_data' => ['types' => []],
+		],
+	];
+
+	public function __construct(
+		private readonly AccountMapper $accountMapper,
+		private readonly AccountService $accountService,
+		private readonly RoomSyncService $roomSyncService,
+		private readonly ITimeFactory $timeFactory,
+		private readonly LoggerInterface $logger,
+	) {
+	}
+
+	/** @return list<Account> */
+	public function getDueAccounts(int $limit): array {
+		return $this->accountMapper->getDueForSync($this->timeFactory->getTime() - self::SYNC_INTERVAL, $limit);
+	}
+
+	/**
+	 * Wait for news from the homeserver of the user, so Matrix conversations
+	 * are live while the user has one open. The initial sync is left to the
+	 * background job.
+	 *
+	 * @param int $timeout Seconds to wait at most
+	 */
+	public function foregroundSync(string $userId, int $timeout): void {
+		$account = $this->accountService->getForUser($userId);
+		if ($account !== null && $account->getNextBatch() !== null) {
+			$this->syncAccount($account, $timeout, $timeout);
+		}
+	}
+
+	/**
+	 * Sync until the budget is used up or the homeserver has nothing new
+	 *
+	 * @param int $budget Seconds to spend at most, a running request is not interrupted
+	 * @param int $longPoll Seconds the homeserver may wait for new events in the first incremental sync
+	 * @return array{batches: int, rooms: int, messages: int, failed: int}|null null when the account is not active or another process syncs it
+	 */
+	public function syncAccount(Account $account, int $budget, int $longPoll = 0): ?array {
+		if ($account->getStatus() !== Account::STATUS_ACTIVE) {
+			return null;
+		}
+		$start = $this->timeFactory->getTime();
+		$account = $this->accountMapper->acquireLock($account, $start, $start + $budget + self::LOCK_SECONDS);
+		if ($account === null) {
+			return null;
+		}
+
+		$stats = ['batches' => 0, 'rooms' => 0, 'messages' => 0, 'failed' => 0];
+		try {
+			$client = $this->accountService->getClient($account, 60);
+			$error = null;
+			try {
+				if ($account->getFilterId() === null) {
+					$account->setFilterId($client->createFilter($account->getMxid(), self::FILTER));
+					$this->accountMapper->update($account);
+				}
+
+				if ($this->roomSyncService->hasHistoryToLoad($account, RoomSyncService::GAP_STATES)) {
+					$result = $this->roomSyncService->loadHistory($account, $client, min($start + RoomSyncService::GAP_LOAD_SECONDS, $start + $budget), RoomSyncService::GAP_STATES);
+					$stats['rooms'] += $result['rooms'];
+					$stats['messages'] += $result['messages'];
+					$stats['failed'] += $result['failed'];
+				}
+
+				do {
+					$since = $account->getNextBatch() ?? '';
+					$batch = $client->sync($since, (string)$account->getFilterId(), $since !== '' ? $longPoll * 1000 : 0);
+					$longPoll = 0;
+					$result = $this->roomSyncService->process($account, $client, $batch, $since === '');
+					$stats['batches']++;
+					$stats['rooms'] += $result['rooms'];
+					$stats['messages'] += $result['messages'];
+					$stats['failed'] += $result['failed'];
+
+					// Failed rooms are synced again on their own, the other rooms move on
+					$account->setNextBatch($batch->nextBatch);
+					$account->setLastSync($this->timeFactory->getTime());
+					$account->setLastError($result['failed'] > 0 ? $result['failed'] . ' rooms failed to sync, see the log' : null);
+					$this->accountMapper->update($account);
+				} while (!$batch->isEmpty() && $this->timeFactory->getTime() - $start < $budget);
+			} catch (UnknownTokenException $e) {
+				throw $e;
+			} catch (MatrixException|DoesNotExistException $e) {
+				$error = $e->getMessage();
+			} catch (\Throwable $e) {
+				$this->logger->error('Matrix sync failed for ' . $account->getMxid(), ['exception' => $e]);
+				$error = $e->getMessage();
+			}
+			if ($error !== null) {
+				// The failed rooms are still synced again, they don't depend on the regular sync
+				$this->recordError($account, $error);
+			}
+
+			$this->roomSyncService->releaseHeldRooms($account, $client);
+			if ($account->getFailedRooms() !== null) {
+				$result = $this->roomSyncService->retryFailedRooms($account, $client, $start + $budget);
+				$stats['rooms'] += $result['rooms'];
+				$stats['messages'] += $result['messages'];
+				$stats['failed'] += $result['failed'];
+				if ($result['failed'] > 0 && $error === null) {
+					$account->setLastError($result['failed'] . ' rooms failed to sync again, see the log');
+				}
+				if ($result['rooms'] + $result['failed'] > 0) {
+					$this->accountMapper->update($account);
+				}
+			}
+
+			// Only with the time that is left, gaps are loaded over many runs. They stay with the
+			// sync, as it skips the timeline of these rooms, the history import has its own job.
+			if ($error === null && $this->timeFactory->getTime() < $start + $budget) {
+				$result = $this->roomSyncService->loadHistory($account, $client, $start + $budget, RoomSyncService::GAP_STATES);
+				$stats['rooms'] += $result['rooms'];
+				$stats['messages'] += $result['messages'];
+				$stats['failed'] += $result['failed'];
+				if ($result['failed'] > 0) {
+					$account->setLastError($result['failed'] . ' rooms failed to load their history, see the log');
+					$this->accountMapper->update($account);
+				}
+			}
+		} catch (UnknownTokenException $e) {
+			$this->accountService->markTokenInvalid($account, $e->getMessage());
+		} catch (MatrixException|DoesNotExistException $e) {
+			$this->recordError($account, $e->getMessage());
+		} catch (\Throwable $e) {
+			$this->logger->error('Matrix sync failed for ' . $account->getMxid(), ['exception' => $e]);
+			$this->recordError($account, $e->getMessage());
+		} finally {
+			$this->accountMapper->releaseLock($account);
+		}
+		return $stats;
+	}
+
+	/** @return list<Account> */
+	public function getAccountsImportingHistory(int $limit): array {
+		return $this->accountMapper->getLoadingHistory(RoomSyncService::IMPORT_STATES, $this->timeFactory->getTime(), $limit);
+	}
+
+	/**
+	 * Search the start of the history of new conversations and import it, outside
+	 * of the sync lock, so the sync is not held up by it
+	 *
+	 * @param int $budget Seconds to spend at most, a running request is not interrupted
+	 * @return array{rooms: int, messages: int, failed: int}|null null when the account is not active or failed
+	 */
+	public function importHistory(Account $account, int $budget): ?array {
+		if ($account->getStatus() !== Account::STATUS_ACTIVE) {
+			return null;
+		}
+		try {
+			$client = $this->accountService->getClient($account, 60);
+			$result = $this->roomSyncService->loadHistory($account, $client, $this->timeFactory->getTime() + $budget, RoomSyncService::IMPORT_STATES);
+			if ($result['failed'] > 0) {
+				$account->setLastError($result['failed'] . ' rooms failed to load their history, see the log');
+				$this->accountMapper->update($account);
+			}
+			$gaps = $this->loadGapsWhileNoSyncRuns($account, $client);
+			return [
+				'rooms' => $result['rooms'] + $gaps['rooms'],
+				'messages' => $result['messages'] + $gaps['messages'],
+				'failed' => $result['failed'] + $gaps['failed'],
+			];
+		} catch (UnknownTokenException $e) {
+			$this->accountService->markTokenInvalid($account, $e->getMessage());
+		} catch (\Throwable $e) {
+			$this->logger->error('Matrix history import failed for ' . $account->getMxid(), ['exception' => $e]);
+		}
+		return null;
+	}
+
+	/**
+	 * Imports that reached the newest event left the rest to the sync as a gap. When no
+	 * sync runs, it is loaded right away under the sync lock, so the conversation is
+	 * unlocked without waiting for the next sync with time to spare. Otherwise the
+	 * running sync loads it.
+	 *
+	 * @return array{rooms: int, messages: int, failed: int}
+	 * @throws UnknownTokenException
+	 * @throws DoesNotExistException when the account was removed meanwhile
+	 */
+	protected function loadGapsWhileNoSyncRuns(Account $account, Client $client): array {
+		$none = ['rooms' => 0, 'messages' => 0, 'failed' => 0];
+		if (!$this->roomSyncService->hasHistoryToLoad($account, RoomSyncService::GAP_STATES)) {
+			return $none;
+		}
+		$now = $this->timeFactory->getTime();
+		$locked = $this->accountMapper->acquireLock($account, $now, $now + RoomSyncService::GAP_LOAD_SECONDS + self::LOCK_SECONDS);
+		if ($locked === null) {
+			return $none;
+		}
+		try {
+			return $this->roomSyncService->loadHistory($locked, $client, $now + RoomSyncService::GAP_LOAD_SECONDS, RoomSyncService::GAP_STATES);
+		} finally {
+			$this->accountMapper->releaseLock($locked);
+		}
+	}
+
+	/**
+	 * Forget the sync position and filter, so the next sync is an initial sync
+	 */
+	public function resetSyncPosition(Account $account): void {
+		$account->setNextBatch(null);
+		$account->setFilterId(null);
+		$this->accountMapper->update($account);
+	}
+
+	protected function recordError(Account $account, string $message): void {
+		$account->setLastError(mb_substr($message, 0, 1000));
+		$account->setLastSync($this->timeFactory->getTime());
+		$this->accountMapper->update($account);
+	}
+}

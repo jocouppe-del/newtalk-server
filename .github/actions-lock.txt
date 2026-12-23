@@ -1,0 +1,33 @@
+# SPDX-FileCopyrightText: 2025 Nextcloud GmbH and Nextcloud contributors
+# SPDX-License-Identifier: MIT
+723c8e27a0af5b37fb634ee35e60742e appstore-build-publish.yml
+f6872b1c1bc4b11e1c8e3387032e9ea9 block-unconventional-commits.yml
+5e4688cb6f4def1f540fd45a7aa600f2 command-openapi.yml
+9dad14cb3593202357410f219a1e1e1d dependabot-approve-merge.yml
+0ff0efd6f3f30dba409986cfa0855be3 fixup.yml
+c19a590abea036b5134419d8a045539a lint-eslint.yml
+6c63eedb9f4175449690e032773cc308 lint-info-xml.yml
+4c8f561064a4c5401b533ff1999841c7 lint-php-cs.yml
+4cc11b792c378c4bf40c6027616a8913 lint-php.yml
+18ae44b562ad5a1665ba718d072a2393 lint-stylelint.yml
+7f5c338bf6313e616fc490eb0fce6046 node-test.yml
+03759c9dc0fa748cb927b9f9cadf2925 node.yml
+4ad4864a5910cf74f27d8ff000fe4f73 openapi.yml
+96097203195936f49766fb46116c6ddf phpunit-mariadb.yml
+222cada5dde7fafc9281b1b5316d8ffe phpunit-mysql.yml
+7cf22acab255bf609dc30068bc7a46fb phpunit-oci.yml
+2370309298e391d67233bcd5cff2fa0c phpunit-pgsql.yml
+8354963ed4fb8e953c7487887cf8b839 phpunit-sqlite.yml
+c0309c46b2599b0b071961a28fa3e3e8 pr-feedback.yml
+58d55b805a7e91980b16749623677f69 psalm.yml
+5e9f2d17ce026870ff3644530d2405f6 reuse.yml
+abcb8206c3f6c5a9dc86cccf57846bfc update-nextcloud-ocp-approve-merge.yml
+4f220db49d09bed9e424cd10602c68fa update-nextcloud-ocp.yml
+2ff49b0d4dcd3ea8228967b1724f3784 update-stable-titles.yml
+88abd55c0334861cf7af07faa693dff0 lint-typescript.yml
+b98678f4eb572e57fe3e06eee6196b0c sync-workflow-templates.yml
+ea52a16c71081514a41df3e15364ef82 ai-policy.yml
+24eeefce30ee7ccc4c1b14c41b8adbeb npm-build.yml
+de2fc85a56fcd839e4889132014516ad npm-audit-fix.yml
+75954484649bb5b8cc7fb1ac784674cf rector-apply.yml
+3e3f2e8c60b239e731d4ebe4508aca65 release-relay.yml

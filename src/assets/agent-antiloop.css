@@ -1,0 +1,41 @@
+/* SPDX-FileCopyrightText: 2026 John Couppe
+   SPDX-License-Identifier: AGPL-3.0-or-later
+
+   New Talk — anti-boucle bot-a-bot.
+
+   Principe : chaque agent tague ses messages avec un marqueur invisible.
+   Un message dont l'expediteur est un bot ET dont le corps contient deja
+   la reponse d'un autre bot ne declenche rien cote client.
+   Ce fichier ne bloque pas cote serveur : il signale visuellement et
+   laisse la logique de decision au serveur (BotService.php).             */
+
+/* Marqueur d'agent : bande verticale de couleur + nom en tete */
+.message[data-actor-type='bots'] .message-main__text::before {
+	content: '';
+	display: block;
+	height: 2px;
+	margin-block-end: 4px;
+	background: currentColor;
+	opacity: 0.35;
+}
+
+/* Les messages qui se repondent a eux-memes (echo) sont estompes */
+.message[data-actor-type='bots'][data-echo='true'] {
+	opacity: 0.45;
+	filter: grayscale(0.6);
+}
+
+/* Badge discret pour identifier l'agent dans le fil */
+.message[data-actor-type='bots'] .message-main__info::after {
+	content: 'bot';
+	display: inline-block;
+	margin-inline-start: 6px;
+	padding: 0 5px;
+	border-radius: 6px;
+	font-size: 10px;
+	line-height: 14px;
+	letter-spacing: 0.04em;
+	text-transform: uppercase;
+	background: var(--color-background-dark);
+	color: var(--color-text-maxcontrast);
+}
