@@ -3,6 +3,9 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 
+// New Talk : couleurs par agent et marqueur anti-boucle bot-a-bot.
+import './assets/agent-colors.css'
+import './assets/agent-antiloop.css'
 import { getCSPNonce } from '@nextcloud/auth'
 import { emit, subscribe } from '@nextcloud/event-bus'
 import { generateFilePath } from '@nextcloud/router'

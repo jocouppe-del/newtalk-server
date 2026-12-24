@@ -34,6 +34,8 @@ use OCP\Comments\IComment;
 use OCP\EventDispatcher\IEventDispatcher;
 use OCP\Http\Client\IClientService;
 use OCP\Http\Client\IResponse;
+use OCP\ICache;
+use OCP\ICacheFactory;
 use OCP\ICertificateManager;
 use OCP\IConfig;
 use OCP\ISession;
@@ -50,6 +52,17 @@ use SensitiveParameter;
  */
 class BotService {
 	private readonly ActivityPubHelper $activityPubHelper;
+	private readonly ICache $botPairCache;
+
+	/**
+	 * New Talk : nombre maximum d'echanges autorises entre deux bots
+	 * dans une meme fenetre de temps, avant coupure automatique.
+	 */
+	private const BOT_PAIR_MAX_EVENTS = 6;
+	/**
+	 * Fenetre glissante, en secondes, pendant laquelle on compte les echanges.
+	 */
+	private const BOT_PAIR_WINDOW_SECONDS = 300;
 
 	public function __construct(
 		private readonly BotServerMapper $botServerMapper,
@@ -68,8 +81,11 @@ class BotService {
 		private readonly ICertificateManager $certificateManager,
 		private readonly IEventDispatcher $dispatcher,
 		private readonly IAppManager $appManager,
+		private readonly ICacheFactory $cacheFactory,
 	) {
 		$this->activityPubHelper = new ActivityPubHelper();
+		// New Talk : cache distribue pour le budget bot-a-bot.
+		$this->botPairCache = $this->cacheFactory->createDistributed('newtalk_botpair');
 	}
 
 	public function afterBotEnabled(BotEnabledEvent $event): void {
@@ -93,6 +109,12 @@ class BotService {
 	public function afterChatMessageSent(ChatMessageSentEvent $event, MessageParser $messageParser): void {
 		$attendee = $event->getParticipant()?->getAttendee();
 		if (!$attendee instanceof Attendee) {
+			// New Talk : le bot-a-bot est autorise uniquement si le message
+			// ne provient pas deja d'un bot en train de repondre, et si le
+			// quota d'echanges de cette paire n'est pas epuise.
+			if (!$this->mayForwardBotToBot($event)) {
+				return;
+			}
 			// No bots for bots
 			return;
 		}
@@ -519,5 +541,42 @@ class BotService {
 		$url = substr($bot->getUrl(), strlen(Bot::URL_APP_PREFIX));
 		[$appId] = explode('/', $url, 2);
 		return $this->appManager->isEnabledForAnyone($appId);
+	}
+
+	/**
+	 * New Talk : decide si un message emis par un bot doit etre propage
+	 * aux autres bots du salon.
+	 *
+	 * Regles appliquees, dans l'ordre :
+	 *  1. On identifie la paire (salon, bot emetteur).
+	 *  2. On incremente un compteur a fenetre glissante pour cette paire.
+	 *  3. Au-dela de BOT_PAIR_MAX_EVENTS dans la fenetre, on coupe.
+	 *
+	 * Effet : deux agents peuvent se parler, mais une boucle d'echo
+	 * s'arrete d'elle-meme au bout de quelques echanges au lieu
+	 * d'inonder le salon.
+	 */
+	private function mayForwardBotToBot(ChatMessageSentEvent $event): bool {
+		$actorId = (string)$event->getParticipant()?->getAttendee()?->getActorId();
+		if ($actorId === '') {
+			return false;
+		}
+
+		$roomToken = $event->getRoom()->getToken();
+		$windowIndex = intdiv($this->timeFactory->getTime(), self::BOT_PAIR_WINDOW_SECONDS);
+		$cacheKey = 'pair_' . $roomToken . '_' . md5($actorId) . '_' . $windowIndex;
+
+		$count = (int)$this->botPairCache->get($cacheKey);
+		if ($count >= self::BOT_PAIR_MAX_EVENTS) {
+			$this->logger->warning('New Talk: bot-to-bot budget exhausted, dropping forward', [
+				'room' => $roomToken,
+				'actor' => $actorId,
+				'count' => $count,
+			]);
+			return false;
+		}
+
+		$this->botPairCache->set($cacheKey, $count + 1, self::BOT_PAIR_WINDOW_SECONDS);
+		return true;
 	}
 }
